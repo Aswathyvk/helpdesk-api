@@ -1,0 +1,129 @@
+from typing import Literal
+
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
+from fastapi.security import OAuth2PasswordRequestForm
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.auth import (create_token, get_current_user, hash_password,
+                      require_support, verify_password)
+from app.database import Base, engine, get_db
+from app.models import Ticket, User
+from app.notify import send_status_email
+from app.rules import can_change
+
+Base.metadata.create_all(engine)
+
+app = FastAPI(title="Helpdesk")
+
+
+class UserCreate(BaseModel):
+    email: str = Field(min_length=5)
+    password: str = Field(min_length=8)
+
+    @field_validator("password")
+    @classmethod
+    def not_too_long(cls, value: str) -> str:
+        if len(value.encode()) > 72:
+            raise ValueError("Password too long")
+        return value
+
+
+class TicketCreate(BaseModel):
+    title: str = Field(min_length=3)
+
+
+class TicketUpdate(BaseModel):
+    status: Literal["open", "in_progress", "closed"]
+
+
+class TicketOut(BaseModel):
+    id: int
+    title: str
+    status: str
+    owner_id: int
+
+
+@app.post("/register", status_code=201)
+def register(data: UserCreate, db: Session = Depends(get_db)):
+    email = data.email.lower()
+    if db.scalar(select(User).where(User.email == email)):
+        raise HTTPException(status_code=409, detail="Email already used")
+    db.add(User(email=email, password_hash=hash_password(data.password)))
+    db.commit()
+    return {"message": "Registered"}
+
+
+@app.post("/login")
+def login(form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    user = db.scalar(select(User).where(User.email == form.username.lower()))
+    if user is None or not verify_password(form.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Wrong email or password")
+    return {"access_token": create_token(user.id), "token_type": "bearer"}
+
+
+def find_ticket(
+    ticket_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Ticket:
+    ticket = db.get(Ticket, ticket_id)
+    if ticket is None or (user.role != "support" and ticket.owner_id != user.id):
+        raise HTTPException(status_code=404, detail="Ticket not found")
+    return ticket
+
+
+@app.post("/tickets", response_model=TicketOut, status_code=201)
+def create_ticket(
+    data: TicketCreate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    ticket = Ticket(title=data.title, owner_id=user.id)
+    db.add(ticket)
+    db.commit()
+    db.refresh(ticket)
+    return ticket
+
+
+@app.get("/tickets", response_model=list[TicketOut])
+def list_tickets(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    query = select(Ticket)
+    if user.role != "support":
+        query = query.where(Ticket.owner_id == user.id)
+    return db.scalars(query).all()
+
+
+@app.get("/tickets/{ticket_id}", response_model=TicketOut)
+def get_ticket(ticket: Ticket = Depends(find_ticket)):
+    return ticket
+
+
+@app.patch("/tickets/{ticket_id}", response_model=TicketOut,
+           dependencies=[Depends(require_support)])
+def update_ticket(
+    data: TicketUpdate,
+    background: BackgroundTasks,
+    ticket: Ticket = Depends(find_ticket),
+    db: Session = Depends(get_db),
+):
+    if not can_change(ticket.status, data.status):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot change {ticket.status} to {data.status}",
+        )
+    ticket.status = data.status
+    db.commit()
+    db.refresh(ticket)
+
+    owner = db.get(User, ticket.owner_id)
+    background.add_task(send_status_email, owner.email, ticket.id, ticket.status)
+    return ticket
+
+
+@app.delete("/tickets/{ticket_id}", status_code=204,
+            dependencies=[Depends(require_support)])
+def delete_ticket(ticket: Ticket = Depends(find_ticket), db: Session = Depends(get_db)):
+    db.delete(ticket)
+    db.commit()
