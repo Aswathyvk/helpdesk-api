@@ -13,7 +13,7 @@ from app.models import Ticket, User
 from app.notify import send_status_email
 from app.rules import can_change
 
-Base.metadata.create_all(engine)
+
 
 app = FastAPI(title="Helpdesk")
 
