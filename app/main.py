@@ -1,19 +1,18 @@
+from datetime import datetime
 from typing import Literal
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.auth import (create_token, get_current_user, hash_password,
                       require_support, verify_password)
-from app.database import Base, engine, get_db
-from app.models import Ticket, User
+from app.database import get_db
+from app.models import Comment, Ticket, User
 from app.notify import send_status_email
 from app.rules import can_change
-
-
 
 app = FastAPI(title="Helpdesk")
 
@@ -43,6 +42,18 @@ class TicketOut(BaseModel):
     title: str
     status: str
     owner_id: int
+
+
+class CommentCreate(BaseModel):
+    text: str = Field(min_length=1, max_length=1000)
+
+
+class CommentOut(BaseModel):
+    id: int
+    text: str
+    ticket_id: int
+    author_id: int
+    created_at: datetime
 
 
 @app.post("/register", status_code=201)
@@ -125,5 +136,32 @@ def update_ticket(
 @app.delete("/tickets/{ticket_id}", status_code=204,
             dependencies=[Depends(require_support)])
 def delete_ticket(ticket: Ticket = Depends(find_ticket), db: Session = Depends(get_db)):
+    # Remove sticky notes first, or Postgres says no.
+    db.execute(delete(Comment).where(Comment.ticket_id == ticket.id))
     db.delete(ticket)
     db.commit()
+
+
+@app.post("/tickets/{ticket_id}/comments", response_model=CommentOut, status_code=201)
+def add_comment(
+    data: CommentCreate,
+    ticket: Ticket = Depends(find_ticket),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if ticket.status == "closed":
+        raise HTTPException(status_code=409, detail="Ticket is closed")
+    comment = Comment(text=data.text, ticket_id=ticket.id, author_id=user.id)
+    db.add(comment)
+    db.commit()
+    db.refresh(comment)
+    return comment
+
+
+@app.get("/tickets/{ticket_id}/comments", response_model=list[CommentOut])
+def list_comments(
+    ticket: Ticket = Depends(find_ticket),
+    db: Session = Depends(get_db),
+):
+    query = select(Comment).where(Comment.ticket_id == ticket.id).order_by(Comment.id)
+    return db.scalars(query).all()
