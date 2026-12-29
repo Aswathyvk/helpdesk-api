@@ -1,7 +1,8 @@
+import logging
 from datetime import datetime
 from typing import Literal
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import delete, func, select
@@ -15,6 +16,7 @@ from app.notify import send_status_email
 from app.rules import can_change
 
 app = FastAPI(title="Helpdesk")
+logger = logging.getLogger(__name__)
 
 
 class UserCreate(BaseModel):
@@ -148,7 +150,6 @@ def get_ticket(ticket: Ticket = Depends(find_ticket)):
            dependencies=[Depends(require_support)])
 def update_ticket(
     data: TicketUpdate,
-    background: BackgroundTasks,
     ticket: Ticket = Depends(find_ticket),
     db: Session = Depends(get_db),
 ):
@@ -162,7 +163,12 @@ def update_ticket(
     db.refresh(ticket)
 
     owner = db.get(User, ticket.owner_id)
-    background.add_task(send_status_email, owner.email, ticket.id, ticket.status)
+    # Put a note on the Redis board. Worker sends the email.
+    try:
+        send_status_email.delay(owner.email, ticket.id, ticket.status)
+    except Exception:
+        # Status is already saved, so do not fail the request.
+        logger.exception("Could not queue email for ticket %s", ticket.id)
     return ticket
 
 
