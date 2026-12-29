@@ -1,10 +1,10 @@
 from datetime import datetime
 from typing import Literal
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from app.auth import (create_token, get_current_user, hash_password,
@@ -116,10 +116,26 @@ def create_ticket(
 
 
 @app.get("/tickets", response_model=list[TicketOut])
-def list_tickets(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def list_tickets(
+    search: str | None = None,
+    status: Literal["open", "in_progress", "closed"] | None = None,
+    page: int = Query(1, ge=1),
+    size: int = Query(10, ge=1, le=100),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     query = select(Ticket)
+    # Employee sees own only. Keep this first.
     if user.role == "employee":
         query = query.where(Ticket.owner_id == user.id)
+    if search:
+        # lower() on both sides: LAPTOP and laptop both match.
+        word = search.lower()
+        query = query.where(func.lower(Ticket.title).contains(word, autoescape=True))
+    if status:
+        query = query.where(Ticket.status == status)
+    # Page 1 skips 0, page 2 skips one page, and so on.
+    query = query.order_by(Ticket.id).offset((page - 1) * size).limit(size)
     return db.scalars(query).all()
 
 
