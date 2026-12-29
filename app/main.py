@@ -8,7 +8,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.auth import (create_token, get_current_user, hash_password,
-                      require_support, verify_password)
+                      require_admin, require_support, verify_password)
 from app.database import get_db
 from app.models import Comment, Ticket, User
 from app.notify import send_status_email
@@ -29,6 +29,11 @@ class UserCreate(BaseModel):
         return value
 
 
+class UserOut(BaseModel):
+    id: int
+    email: str
+
+
 class TicketCreate(BaseModel):
     title: str = Field(min_length=3)
 
@@ -37,11 +42,16 @@ class TicketUpdate(BaseModel):
     status: Literal["open", "in_progress", "closed"]
 
 
+class TicketAssign(BaseModel):
+    support_id: int
+
+
 class TicketOut(BaseModel):
     id: int
     title: str
     status: str
     owner_id: int
+    assigned_to: int | None
 
 
 class CommentCreate(BaseModel):
@@ -74,13 +84,20 @@ def login(form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get
     return {"access_token": create_token(user.id), "token_type": "bearer"}
 
 
+@app.get("/support-users", response_model=list[UserOut],
+         dependencies=[Depends(require_admin)])
+def list_support_users(db: Session = Depends(get_db)):
+    query = select(User).where(User.role == "support").order_by(User.id)
+    return db.scalars(query).all()
+
+
 def find_ticket(
     ticket_id: int,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Ticket:
     ticket = db.get(Ticket, ticket_id)
-    if ticket is None or (user.role != "support" and ticket.owner_id != user.id):
+    if ticket is None or (user.role == "employee" and ticket.owner_id != user.id):
         raise HTTPException(status_code=404, detail="Ticket not found")
     return ticket
 
@@ -101,7 +118,7 @@ def create_ticket(
 @app.get("/tickets", response_model=list[TicketOut])
 def list_tickets(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     query = select(Ticket)
-    if user.role != "support":
+    if user.role == "employee":
         query = query.where(Ticket.owner_id == user.id)
     return db.scalars(query).all()
 
@@ -130,6 +147,24 @@ def update_ticket(
 
     owner = db.get(User, ticket.owner_id)
     background.add_task(send_status_email, owner.email, ticket.id, ticket.status)
+    return ticket
+
+
+@app.patch("/tickets/{ticket_id}/assign", response_model=TicketOut,
+           dependencies=[Depends(require_admin)])
+def assign_ticket(
+    data: TicketAssign,
+    ticket: Ticket = Depends(find_ticket),
+    db: Session = Depends(get_db),
+):
+    if ticket.status == "closed":
+        raise HTTPException(status_code=409, detail="Ticket is closed")
+    person = db.get(User, data.support_id)
+    if person is None or person.role != "support":
+        raise HTTPException(status_code=400, detail="Not a support person")
+    ticket.assigned_to = person.id
+    db.commit()
+    db.refresh(ticket)
     return ticket
 
 

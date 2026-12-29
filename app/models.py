@@ -22,6 +22,10 @@ class Ticket(Base):
     title: Mapped[str]
     status: Mapped[str] = mapped_column(default="open")
     owner_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    # FK needs a name, or SQLite migration fails.
+    assigned_to: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", name="fk_tickets_assigned_to_users")
+    )
 
 
 class Comment(Base):

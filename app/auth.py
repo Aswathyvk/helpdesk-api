@@ -41,6 +41,13 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
 
 
 def require_support(user: User = Depends(get_current_user)) -> User:
-    if user.role != "support":
+    # Boss (admin) can do everything support can.
+    if user.role not in ("support", "admin"):
         raise HTTPException(status_code=403, detail="Support only")
+    return user
+
+
+def require_admin(user: User = Depends(get_current_user)) -> User:
+    if user.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin only")
     return user
